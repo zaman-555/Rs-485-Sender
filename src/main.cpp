@@ -1,96 +1,155 @@
-
-#include <Arduino.h> // Include Arduino header for randomSeed and analogRead
 #include <HardwareSerial.h>
 #include <Wire.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
+#include "config.h"
 
-// RS485 Pins
-#define DE 4
-#define RE 2
-#define RXD2 32  // GPIO32 for RX
-#define TXD2 33  // GPIO33 for TX
-
-// OLED Display
-#define SCREEN_WIDTH 128
-#define SCREEN_HEIGHT 64
-#define OLED_RESET -1
 Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
 
-int counter = 0;
+#define MY_ID DEVICE_A
+#define TARGET_ID DEVICE_B
+
+uint8_t sequence = 0;
+uint32_t lastSendTime = 0;
+bool waitingForAck = false;
+uint8_t lastSentData = 0;
+
+// Function declarations
+void setTransmitMode();
+void setReceiveMode();
+uint8_t calculateChecksum(Packet packet);
+bool sendPacket(uint8_t destination, uint8_t command, uint8_t data);
+void receiveData();
+void processPacket(Packet packet);
+void updateDisplay(String status, String line1, String line2);
 
 void setup() {
-  // Initialize Serial
   Serial.begin(115200);
   Serial2.begin(9600, SERIAL_8N1, RXD2, TXD2);
-
-  // Initialize RS485 pins
+  
+  // RS485 pins
   pinMode(DE, OUTPUT);
   pinMode(RE, OUTPUT);
-  digitalWrite(DE, LOW);
-  digitalWrite(RE, LOW);
-
-  // Initialize OLED
-  Wire.begin();
+  setReceiveMode();
+  
+  // OLED
+  Wire.begin(OLED_SDA, OLED_SCL);
   if(!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
-    Serial.println(F("SSD1306 allocation failed"));
-    for(;;);
+    Serial.println("OLED failed");
   }
   display.clearDisplay();
   display.setTextSize(1);
   display.setTextColor(SSD1306_WHITE);
   
-  display.display();
-  randomSeed(analogRead(0));
-
-  Serial.println("RS485 Sender with OLED Ready");
+  updateDisplay("BOOT", "Device A Ready", "");
+  Serial.println("Device A - Car Controller Ready");
 }
 
-void updateDisplay(String status, String data) {
+void setTransmitMode() {
+  digitalWrite(DE, HIGH);
+  digitalWrite(RE, HIGH);
+  delayMicroseconds(50);
+}
+
+void setReceiveMode() {
+  digitalWrite(DE, LOW);
+  digitalWrite(RE, LOW);
+  delayMicroseconds(50);
+}
+
+uint8_t calculateChecksum(Packet packet) {
+  return packet.destination ^ packet.source ^ packet.command ^ packet.data;
+}
+
+bool sendPacket(uint8_t destination, uint8_t command, uint8_t data) {
+  Packet packet;
+  packet.destination = destination;
+  packet.source = MY_ID;
+  packet.command = command;
+  packet.data = data;
+  packet.checksum = calculateChecksum(packet);
+  
+  setTransmitMode();
+  size_t bytesSent = Serial2.write((uint8_t*)&packet, sizeof(Packet));
+  Serial2.flush();
+  setReceiveMode();
+  
+  if (bytesSent == sizeof(Packet)) {
+    lastSentData = data;
+    waitingForAck = true;
+    return true;
+  }
+  return false;
+}
+
+void receiveData() {
+  if (Serial2.available() >= sizeof(Packet)) {
+    Packet packet;
+    Serial2.readBytes((uint8_t*)&packet, sizeof(Packet));
+    
+    // Verify packet
+    if (packet.header != 0xAA) return;
+    if (packet.destination != MY_ID) return;
+    if (packet.checksum != calculateChecksum(packet)) return;
+    
+    processPacket(packet);
+  }
+}
+
+void processPacket(Packet packet) {
+  switch(packet.command) {
+    case CMD_PING:
+      updateDisplay("PING", "From Device B", String(packet.data, HEX));
+      sendPacket(packet.source, CMD_ACK, packet.data);
+      break;
+      
+    case CMD_DATA:
+      updateDisplay("DATA", "Received: " + String(packet.data), "From: " + String(packet.source));
+      sendPacket(packet.source, CMD_ACK, packet.data);
+      break;
+      
+    case CMD_ACK:
+      if (waitingForAck && packet.data == lastSentData) {
+        updateDisplay("ACK", "Received ACK", "Data: " + String(packet.data));
+        waitingForAck = false;
+      }
+      break;
+      
+    case CMD_ERROR:
+      updateDisplay("ERROR", "From Device", String(packet.data, HEX));
+      break;
+  }
+}
+
+void updateDisplay(String status, String line1, String line2) {
   display.clearDisplay();
   display.setCursor(0, 0);
-  
-  display.println("RS485 SENDER");
-  display.println("------------");
-  display.print("Status: ");
-  display.println(status);
-  display.print("Data: ");
-  display.println(data);
-  display.print("Count: ");
-  display.println(counter);
-  
+  display.println("DEVICE A - CAR");
+  display.println("Status: " + status);
+  display.println(line1);
+  display.println(line2);
+  display.println("Seq: " + String(sequence));
   display.display();
 }
 
 void loop() {
-  // Generate random data
-  int data = random(65, 91); // A-Z ASCII
-  char dataChar = (char)data;
+  receiveData();
   
-  // Switch to transmit mode
-  digitalWrite(DE, HIGH);
-  digitalWrite(RE, HIGH);
-  delayMicroseconds(100);
+  // Send data every 3 seconds
+  if (millis() - lastSendTime > 3000 && !waitingForAck) {
+    uint8_t data = random(1, 100);
+    if (sendPacket(TARGET_ID, CMD_DATA, data)) {
+      updateDisplay("SENDING", "Data: " + String(data), "To: " + String(TARGET_ID));
+      lastSendTime = millis();
+      sequence++;
+    }
+  }
   
-  // Send data
-  Serial2.write(data);
+  // Timeout for ACK
+  if (waitingForAck && millis() - lastSendTime > 1000) {
+    updateDisplay("TIMEOUT", "No ACK received", "Resending...");
+    waitingForAck = false;
+  }
   
-  // Switch back to receive mode
-  delayMicroseconds(100);
-  digitalWrite(DE, LOW);
-  digitalWrite(RE, LOW);
-
-  // Update OLED
-  String dataStr = String(dataChar) + " [0x" + String(data, HEX) + "]";
-  updateDisplay("SENT", dataStr);
-
-  // Serial output
-  Serial.print("Sent: ");
-  Serial.print(dataChar);
-  Serial.print(" (0x");
-  Serial.print(data, HEX);
-  Serial.println(")");
-  
-  counter++;
-  delay(2000);
+  delay(10);
 }
